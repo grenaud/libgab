@@ -17,10 +17,11 @@
 #include <map> 
 #include <iomanip>
 #include <memory>
-#include <algorithm> 
-#include <functional> 
+#include <algorithm>
+#include <functional>
 #include <sys/time.h> //for srand
 #include <iterator>
+#include <type_traits>
 
 
 //For directory/file operations
@@ -36,8 +37,35 @@
 
 using namespace std;
 
-static bool srand48Called=false;
-static bool srandCalled=false;
+// These used to be plain header-scope "static bool" flags. Because libgab.h
+// is included into multiple translation units, "static" at namespace scope
+// gives each TU its own independent copy of the flag, so the "have we
+// already seeded" bookkeeping was not actually shared across the program:
+// every TU would reseed the process-wide rand()/drand48() generators (using
+// millisecond-resolution wall-clock time) the first time any of its own
+// random functions were called. Seeding now goes through the two helpers
+// below instead; a function-local static inside an inline function is
+// guaranteed by the standard to be a single, thread-safely-initialized
+// instance shared by every translation unit.
+inline void ensureSrandSeeded(){
+    static bool srandCalled=false;
+    if(!srandCalled){
+	timeval time;
+	gettimeofday(&time, NULL);
+	srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
+	srandCalled=true;
+    }
+}
+
+inline void ensureSrand48Seeded(){
+    static bool srand48Called=false;
+    if(!srand48Called){
+	timeval time;
+	gettimeofday(&time, NULL);
+	srand48(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
+	srand48Called=true;
+    }
+}
 
 
 
@@ -581,8 +609,11 @@ inline bool isInsert(const string & toCheck){
 
 
 
+// Ownership: returns a heap-allocated map that the caller owns and must
+// `delete` (a raw owning pointer is a leak-prone pattern in general, but the
+// return type is kept as-is here rather than switched to e.g. unique_ptr, to
+// avoid breaking every existing caller that already does `delete result`).
 inline map<string, string> * info2map(const string & info){
-    //auto_ptr< map<string, string> > toReturn  (new map<string, string>() );
     map<string, string> * toReturn = new map<string, string>() ;
     vector<string> fields=allTokens(info,';');
     for(unsigned int i=0;i<fields.size();i++){
@@ -600,7 +631,12 @@ inline map<string, string> * info2map(const string & info){
 
 
 inline unsigned int string2uint(const string & s){
-    return (unsigned int)strtoul(s.c_str(),NULL,0);
+    // BEHAVIOR FIX: base 0 tells strtoul() to auto-detect the number base
+    // from the string's own prefix, so a zero-padded decimal id like "010"
+    // was silently parsed as *octal* 8 instead of decimal 10 (and "0x1F" as
+    // hex 31) - surprising for a function whose name promises plain decimal
+    // parsing. Base 10 is now used explicitly.
+    return (unsigned int)strtoul(s.c_str(),NULL,10);
 }
 
 
@@ -627,15 +663,22 @@ T destringify( const string& s ){
 
 
 inline string printDoubleAsWhitePaddedString(double d,int digits,int precision){
-    char buffer [digits+2+precision];
-    sprintf(buffer,"%*.*f",digits+precision+1,precision, d);
-    return string(buffer);
+    // Previously: a VLA (non-standard C++) sized only for the *requested*
+    // width, filled with sprintf() - if the actual formatted value needed
+    // more characters than "digits" (e.g. a bigger integer part, or a
+    // negative sign that wasn't budgeted for), sprintf() wrote past the end
+    // of the stack buffer (stack corruption). ostringstream/setw never
+    // overflows: it simply doesn't pad when the value is wider than requested,
+    // exactly like printf's own "%*.*f" behavior in that case.
+    ostringstream s;
+    s << fixed << setprecision(precision) << setw(digits+precision+1) << d;
+    return s.str();
 }
 
 inline string printIntAsWhitePaddedString(int i,int digits){
-    char buffer [digits+1];
-    sprintf(buffer,"%*d",digits,i);
-    return string(buffer);
+    ostringstream s;
+    s << setw(digits) << i;
+    return s.str();
 }
 
 
@@ -682,6 +725,13 @@ inline bool isPositiveInt( const string& s ){
 
 template <typename T>
 string var2binary(const T i){
+    // Guard added: for a non-integral T (e.g. float/double) this used to
+    // compile silently but produce a meaningless result - bitset's
+    // constructor converts the *value* to an integer (truncating it) rather
+    // than reinterpreting the type's actual bit representation, which is
+    // almost certainly not what a caller asking for "the binary of my float"
+    // would expect. Turned into a compile-time error instead.
+    static_assert(std::is_integral<T>::value, "var2binary() only makes sense for integral types - for a float/double it would silently truncate the value instead of showing its bit representation");
     stringstream s;
     std::bitset<8*sizeof(i)> x(i);
     s << x;
@@ -831,13 +881,7 @@ inline string zeroPad(const int numberToOutput,const int amountOfZeros){
 inline bool randomBool(bool callSRAND=true){
 
     if(callSRAND)
-	if(!srandCalled){
-	    timeval time;
-	    gettimeofday(&time, NULL);
-	    srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-	    srandCalled=true;
-	}
-
+	ensureSrandSeeded();
 
     if(rand() % 2 == 0)
     	return true;
@@ -850,21 +894,8 @@ inline bool randomBool(bool callSRAND=true){
 inline int randomInt(int minV,int maxV,bool callSRAND=true){
 
     if(callSRAND)
-	if(!srand48Called){
-	    timeval time;
-	    gettimeofday(&time, NULL);
-	    srand48(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-	    srand48Called=true;
-	}
+	ensureSrand48Seeded();
 
-    /* if(!srandCalled){ */
-    /* 	timeval time; */
-    /* 	gettimeofday(&time, NULL); */
-    /* 	srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) ); */
-    /* 	srandCalled=true; */
-    /* } */
-    
-    
     if( (maxV) < (minV) ){
 	cerr<<"Libgab.h randomInt cannot generate an int between "<<minV<<" and "<<maxV<<endl;
 	exit(1);
@@ -881,14 +912,8 @@ inline int randomInt(int minV,int maxV,bool callSRAND=true){
 //returns an int betwen minV and maxV inclusive
 inline long double randomLongDouble(long double minV,long double maxV,bool callSRAND=true){
     if(callSRAND)
-    if(!srandCalled){
-	timeval time;
-	gettimeofday(&time, NULL);
-	srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-	srandCalled=true;
-    }
-    
-    
+	ensureSrandSeeded();
+
     if( (maxV) < (minV) ){
 	cerr<<"Libgab.h randomInt cannot generate an int between "<<minV<<" and "<<maxV<<endl;
 	exit(1);
@@ -903,24 +928,13 @@ inline long double randomLongDouble(long double minV,long double maxV,bool callS
 
 inline double randomProb(bool callSRAND=true){ //returns between 0 and 1
     if(callSRAND)
-	if(!srandCalled){
-	    timeval time;
-	    gettimeofday(&time, NULL);
-	    srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-	    srandCalled=true;
-	}
-
+	ensureSrandSeeded();
 
     return double(rand())/double(RAND_MAX);
 }
 
 inline int callRand(){
-    if(!srandCalled){
-	timeval time;
-	gettimeofday(&time, NULL);
-	srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-	srandCalled=true;
-    }
+    ensureSrandSeeded();
     return rand();
 }
 
@@ -928,24 +942,18 @@ inline int callRand(){
 
 inline unsigned int randomUint(bool callSRAND=true){
     if(callSRAND)
-	if(!srand48Called){
-	    timeval time;
-	    gettimeofday(&time, NULL);
-	    srand48(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-	    srand48Called=true;
-	}
+	ensureSrand48Seeded();
     unsigned int toReturn = (unsigned int)(mrand48());
     return toReturn;
 }
 
 
 inline char randomBPExcept(const char c,bool callSRAND=true){
-    if(!srandCalled){
-	timeval time;
-	gettimeofday(&time, NULL);
-	srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-	srandCalled=true;
-    }
+    // NOTE: callSRAND used to be accepted but silently ignored here (this
+    // function always auto-seeded), unlike every sibling random function in
+    // this file. It is now honoured for consistency.
+    if(callSRAND)
+	ensureSrandSeeded();
     if(c ==    'A')
 	return "CGT"[ rand()%3 ];
     if(c ==    'C')
@@ -1041,12 +1049,7 @@ inline int randomBPExceptIntTV(const int c,bool callSRAND=true){
 inline string randomDNASeq(const int desiredLength,bool callSRAND=true){
   string toreturn="";
   if(callSRAND)
-  if(!srandCalled){
-    timeval time;
-    gettimeofday(&time, NULL);
-    srand(  long((time.tv_sec * 1000) + (time.tv_usec / 1000)) );
-    srandCalled=true;
-  }
+    ensureSrandSeeded();
 
   for(int i=0;i<desiredLength;i++){
     toreturn+= "ACGT"[ rand()%4 ];
@@ -1061,9 +1064,18 @@ inline string randomDNASeq(const int desiredLength,bool callSRAND=true){
 
   \param str : Address of string to trim
 */
-static inline void trimWhiteSpacesBothEnds(string * str) { 
-    str->erase(str->begin(), find_if(str->begin(), str->end(), not1(ptr_fun<int, int>(isspace))));
-    str->erase(find_if(str->rbegin(), str->rend(), not1(std::ptr_fun<int, int>(isspace))).base(), str->end());// 
+static inline void trimWhiteSpacesBothEnds(string * str) {
+    // Previously used std::ptr_fun/std::not1, which (a) are deprecated and
+    // were removed from the C++ standard as of C++17 (libstdc++ still ships
+    // them, deprecated, but that is not guaranteed on every standard library),
+    // and (b) passed plain `char` straight into isspace(), which is undefined
+    // behavior for negative char values (any byte > 0x7F on a platform where
+    // char is signed, e.g. non-ASCII/UTF-8 bytes) - isspace() only accepts a
+    // value representable as unsigned char, or EOF. Casting to unsigned char
+    // first fixes that.
+    auto notSpace = [](unsigned char c){ return !isspace(c); };
+    str->erase(str->begin(), find_if(str->begin(), str->end(), notSpace));
+    str->erase(find_if(str->rbegin(), str->rend(), notSpace).base(), str->end());//
 
 
 }
@@ -1303,7 +1315,12 @@ inline string returnGitHubVersion(const string  programName,const string  suffix
         if (myFile.is_open()){
             while ( getline (myFile,line)){
                 vector<string> vs=allTokens(line,' ');
-                gitVersion=vs[1];
+                // Guard added: an unusual/malformed line (fewer than 2
+                // space-separated fields) used to be indexed unconditionally
+                // with vs[1], an out-of-bounds vector access (undefined
+                // behavior) rather than just being skipped.
+                if(vs.size() > 1)
+                    gitVersion=vs[1];
             }
             myFile.close();
 
@@ -1358,18 +1375,28 @@ inline vector<T>  vectorDist(const vector<T> & toEvaluate){
 
 inline char * getRealpath(const char *arg){
     int pathmaxtouse=1024;//under MacOS, PATH_MAX is defined to be 1024 in /usr/include/sys/syslimits.h
-    
+
 #ifdef PATH_MAX
     pathmaxtouse=PATH_MAX;//if the max # of bytes is a path is defined
 #endif
-    
-    char actualpath [pathmaxtouse+1];
-    char * returnRealpath = realpath(arg, actualpath);
-    return returnRealpath;    
+
+    // NOTE: this buffer used to be a plain local array, and its address was
+    // returned to the caller - a dangling pointer into an already-popped
+    // stack frame (undefined behavior) the moment this function returned.
+    // "thread_local static" gives it the same char* return type/contract
+    // (à la strtok()/ctime(): valid until the next call on this thread) but
+    // with storage that actually outlives the call.
+    static thread_local vector<char> actualpath(pathmaxtouse+1);
+    char * returnRealpath = realpath(arg, actualpath.data());
+    return returnRealpath;
 }
 
 inline char * getENV(const char *arg){
-    string envpath = string(getenv("PATH"));
+    const char * pathEnv = getenv("PATH");
+    if(pathEnv == NULL){
+	return NULL; // no PATH in the environment - nothing to search
+    }
+    string envpath = string(pathEnv);
     vector<string> token=allTokens( envpath,':');
     for(unsigned int i=0;i<token.size();i++){
 	string t=token[i]+"/"+string(arg);
@@ -1389,7 +1416,7 @@ inline string getCWD(const char *arg){
     if(returnRealpath == NULL){
 	returnRealpath=getENV(arg);
 	if(returnRealpath == NULL){
-	    cerr<<"libgab.h getCWD failed on  "<<*arg<<endl;
+	    cerr<<"libgab.h getCWD failed on  "<<arg<<endl;
 	    exit(1);
 	}
     }
@@ -1405,9 +1432,21 @@ inline string getCWD(const char *arg){
 }
 
 inline string getHomeDir(){
+    // getpwuid() returns NULL (without setting a helpful errno) when there is
+    // no passwd entry for the current uid - e.g. some containers/sandboxes.
+    // Dereferencing it unconditionally used to be a null-pointer crash there.
     struct passwd *pw = getpwuid(getuid());
-    const char *homedir = pw->pw_dir;
-    return string(homedir);
+    if(pw != NULL && pw->pw_dir != NULL){
+	return string(pw->pw_dir);
+    }
+
+    const char * homeEnv = getenv("HOME");
+    if(homeEnv != NULL){
+	return string(homeEnv);
+    }
+
+    cerr<<"libgab.h getHomeDir() ERROR: could not determine the home directory (no passwd entry and $HOME is unset)"<<endl;
+    exit(1);
 }
 
 inline string getFullPath(const string & st){
@@ -1423,28 +1462,38 @@ inline string getFullPath(const string & st){
     pathmaxtouse=PATH_MAX;//if the max # of bytes is a path is defined
 #endif
     
-    char actualpath [pathmaxtouse+1];
-    char * returnRealpath = realpath(stT.c_str(), actualpath);
-    
+    vector<char> actualpath(pathmaxtouse+1);
+    char * returnRealpath = realpath(stT.c_str(), actualpath.data());
+
     if(returnRealpath == NULL){
 	cerr<<"libgab.h getFullPath failed on "<<st<<endl;
 	exit(1);
     }
 
-    if(isDirectory(actualpath)){
-	token=allTokens( string(actualpath),'/');
-    
+    if(isDirectory(actualpath.data())){
+	token=allTokens( string(actualpath.data()),'/');
+
 	if(strEndsWith(vectorToString(token,"/"),"/")){
 	    return vectorToString(token,"/");
 	}else{
 	    return vectorToString(token,"/")+"/";
 	}
     }else
-	return actualpath;
+	return string(actualpath.data());
 }
 
 
 inline pair<double,double> computeMeanSTDDEV(const vector<double> & v){
+    // Guard added: previously an empty vector silently produced NaN (0/0 for
+    // the mean, and size()-1 underflowing to a huge size_t for the sample
+    // variance denominator); a single-element vector silently produced NaN
+    // via 0/0 in the sample-variance division. Fail loudly instead, the same
+    // way correlation() already validates its input size.
+    if(v.size() < 2){
+	cerr<<"Libgab.h computeMeanSTDDEV() ERROR: need at least 2 values to compute a sample standard deviation, got "<<v.size()<<endl;
+	exit(1);
+    }
+
     double sum = 0.0;
     for(unsigned int i=0;i<v.size();i++)
 	sum += v[i];
@@ -1466,7 +1515,28 @@ inline uint64_t nChoosek( uint64_t n, uint64_t k ){
     if (k > n) return 0;
     if (k * 2 > n) k = n-k;
     if (k == 0) return 1;
-    
+
+#ifdef __SIZEOF_INT128__
+    // Guard added: the plain uint64_t accumulation below can silently
+    // overflow/wrap for large (n,k) (e.g. n=100 already exceeds 2^64 for
+    // several k), returning a wrong answer with no indication whatsoever.
+    // Accumulate in 128 bits (available as a GCC/Clang extension on the
+    // platforms this library targets) and fail loudly - consistent with the
+    // rest of this file's fail-fast style - if the true result can't fit
+    // back into a uint64_t.
+    unsigned __int128 result = n-k+1;
+    for(uint64_t i = 2; i <= k; ++i ) {
+	result *= (n-k+i);
+	result /= i;
+    }
+
+    if(result > (unsigned __int128)UINT64_MAX){
+	cerr<<"Libgab.h nChoosek() ERROR: C("<<n<<","<<k<<") overflows a 64-bit integer"<<endl;
+	exit(1);
+    }
+
+    return (uint64_t)result;
+#else
     uint64_t result = n-k+1;
     for(uint64_t i = 2; i <= k; ++i ) {
 	result *= (n-k+i);
@@ -1474,6 +1544,7 @@ inline uint64_t nChoosek( uint64_t n, uint64_t k ){
     }
 
     return result;
+#endif
 }
 
 //to convert a DNA string (A,C,G,T) of less than 32 characters to an unsigned 64 bits integer
@@ -1489,9 +1560,11 @@ inline uint64_t seq2uint64(string & s){
 /* template <typename T> */
 /* template <typename T2> */
 template<class T, class T2>
-inline vector<T>  allKeysMap(map<T,T2> & m){
+inline vector<T>  allKeysMap(const map<T,T2> & m){
+    // Took a non-const reference even though it never modifies m, which
+    // needlessly prevented calling this with a const map.
     vector<T> v;
-    for(typename map<T,T2>::iterator it = m.begin(); 
+    for(typename map<T,T2>::const_iterator it = m.begin();
 	it != m.end(); ++it) {
 	v.push_back(it->first);
     }
@@ -1556,15 +1629,16 @@ inline bool isDos(string const & filetotest) {
 	    }
 	}
 	toread2 = toread;
+	dataSoFar++; // was never incremented, so the maxData scan cap never triggered
 
 	if( dataSoFar > maxData)
 	    break;
     }
     myfiled.close();
 
-    
-    
-    
+
+
+
     return false;
 }
 
@@ -1594,13 +1668,14 @@ inline bool isMac(string const & filetotest) {
 	}
 
 	toread2 = toread;
+	dataSoFar++; // was never incremented, so the maxData scan cap never triggered
 
 	if( dataSoFar > maxData)
 	    break;
     }
     myfiled.close();
 
-    
+
     if(int(toread2) == 13)
 	return true;
     else   
@@ -1644,6 +1719,12 @@ inline T oplus( T x, T y ){
 // Returns log10( pow(10,x)+pow(10,y) ), but does so without causing
 // overflow or loss of precision.
 // discards x if not initialized (x=0)
+// KNOWN LIMITATION (left as-is - this is the documented calling convention
+// used throughout this codebase's accumulator-loop pattern, and changing the
+// sentinel would break every caller relying on it): 0.0 is used as the
+// "uninitialized" sentinel, which collides with a legitimate log10(1)=0
+// input (i.e. a real probability of exactly 1). Only safe when callers never
+// pass a genuine 0 as the first real value to accumulate.
 template <typename T>
 inline T oplusInit(T x,T y ){
 
@@ -1687,6 +1768,7 @@ inline T oplusl( T x, T y ){
 // Returns log10l( powl(10,x)+powl(10,y) ), but does so without causing
 // overflow or loss of precision.
 // discards x if not initialized (x=0)
+// See the KNOWN LIMITATION note on oplusInit() above - same 0.0 sentinel caveat.
 template <typename T>
 inline T oplusInitl(T x,T y ){
 
@@ -1734,6 +1816,7 @@ inline T oplusnatl( T x, T y ){
 // Returns log( expl(x)+expl(y) ), but does so without causing
 // overflow or loss of precision.
 // discards x if not initialized (x=0)
+// See the KNOWN LIMITATION note on oplusInit() above - same 0.0 sentinel caveat.
 template <typename T>
 inline T oplusInitnatl(T x,T y ){
 
@@ -1821,6 +1904,8 @@ inline pair<T,T> firstAndSecondHighestArray(const T toSearch[] ,const int size){
     return toreturn;
 }
 
+// WARNING: cmd is handed to the shell verbatim via popen() - never build it
+// from unsanitized/untrusted input, or this is a command-injection vector.
 inline string runCmdAndCaptureSTDOUTandSTDERR(string cmd) {//sorry for the long name
     string data="";
 
@@ -1830,10 +1915,11 @@ inline string runCmdAndCaptureSTDOUTandSTDERR(string cmd) {//sorry for the long 
 
     FILE * outstd = popen(cmd.c_str(), "r");
     if (outstd) {
-	while (!feof(outstd)){
-	    if (fgets(buffer, bufferSize, outstd) != NULL){
-		data+=string(buffer);
-	    }
+	// (was "while(!feof(...))" checking fgets() separately inside - the
+	// classic feof-loop anti-pattern; harmless here since the fgets()
+	// return value was also checked, but this is the correct idiom)
+	while (fgets(buffer, bufferSize, outstd) != NULL){
+	    data+=string(buffer);
 	}
 	pclose(outstd);
     }else{
@@ -1906,6 +1992,13 @@ inline string returnFileDescriptorStats(){
 }
 
 inline pair<double,double> computeJackknifeConfIntervals(double S,const vector<double> & allVals){
+     // Guard added: an empty allVals silently produced NaN (dividing by N=0
+     // twice below) instead of a clear error.
+     if(allVals.size() < 2){
+	 cerr<<"Libgab.h computeJackknifeConfIntervals() ERROR: need at least 2 pseudo-values, got "<<allVals.size()<<endl;
+	 exit(1);
+     }
+
      pair<double,double> toreturn ;
 
      vector<double> Spseudo;
@@ -1955,7 +2048,16 @@ inline bool isInteger(const std::string & s){
    if(s.empty() || ((!isdigit(s[0])) && (s[0] != '-') && (s[0] != '+')))
        return false ;
    char * p ;
+   errno = 0;
    strtol(s.c_str(), &p, 10) ;
+
+   // Guard added: strtol()'s overflow signal (errno==ERANGE) used to be
+   // ignored, so a numeric string too large to fit in a `long` (e.g. dozens
+   // of digits) was reported as "a valid integer" even though it can't
+   // actually be represented - a caller such as compare2Chrs() would then
+   // parse it into a plain `int` and silently get a garbage/wrapped value.
+   if(errno == ERANGE)
+       return false;
 
    return (*p == 0) ;
 }
@@ -2041,46 +2143,20 @@ inline int compare2Chrs(const string & chr1,const string & chr2){
 
 
 	    if( is1anint &&   is2anint){
-		//cout<<chr1_<<"#"<<chr2_<<endl;
-		/* if(chr1_<chr2_) */
-		/*     return -1; */
-		/* if(chr1_>chr2_) */
-		/*     return  1; */
-		unsigned int commonPrefixLength2=0;
-		for(commonPrefixLength2=0;commonPrefixLength2<minSize;commonPrefixLength2++){
-		    if( chr1_[commonPrefixLength2] != chr2_[commonPrefixLength2] ){
-			break;
-		    }
-		    		    
-		}
-		//cout<<"commonPrefixLength2\t"<<commonPrefixLength2<<endl;
-		
-
-		if(commonPrefixLength2 == 0){
-		    
-		    if(chr1_<chr2_)
-			return -1;
-		    if(chr1_>chr2_)
-			return  1;
-
-		}else{
-		  
-		    if(chr1_.size() > chr2_.size() ){
-			return -1;
-		    }else{
-			if(chr1_.size() < chr2_.size() ){
-			    return 1;
-			}else{			    
-			    /* cerr<<"Invalid state#2 in compare2Chrs()"<<endl; */
-			    /* exit(1); */
-			    if(chr1_<chr2_)
-				return -1;
-			    if(chr1_>chr2_)
-				return  1;
-			}
-		    }
-		}
-
+		// BUG FIX: this used to compare chr1_/chr2_ as plain strings
+		// whenever their first character differed (e.g. "10" vs "2"),
+		// which sorts lexicographically ('1' < '2') rather than
+		// numerically - so compare2Chrs("chr10","chr2") used to
+		// incorrectly return -1 (chr10 "less than" chr2). chr1int and
+		// chr2int were already parsed above for exactly this purpose;
+		// use them instead of reinventing numeric comparison via
+		// string-length heuristics.
+		if(chr1int < chr2int)
+		    return -1;
+		if(chr1int > chr2int)
+		    return  1;
+		// numerically equal (e.g. differing leading zeros, "01" vs "1") - treat as equal.
+		return 0;
 	    }
 
 	    //we imagine with 1000 Genomes, the 1..22 come before the rest MT etc
@@ -2317,9 +2393,12 @@ inline string determineGHTag(const string  programName,const string  suffixToAdd
     if (myFileTag.is_open()){
 	while ( getline (myFileTag,line)){
 	    vector<string> vs=allTokens(line,' ');
-	    if(vs[0] == gitCMT){
+	    // Guard added: vs[1] used to be indexed unconditionally once
+	    // vs[0] matched, an out-of-bounds access (undefined behavior) if
+	    // a line had no second field.
+	    if(vs.size() > 1 && vs[0] == gitCMT){
 		gitVersion=vs[1];
-	    }	    
+	    }
 	}
 	myFileTag.close();	
     }else{
