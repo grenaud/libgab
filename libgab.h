@@ -1224,7 +1224,7 @@ inline string getDateString(){
 	""+
 	stringify(now->tm_year + 1900)+"-"+
 	zeroPad(  (now->tm_mon + 1) ,2)+"-"+
-	zeroPad(  (now->tm_mday + 1) ,2);
+	zeroPad(  now->tm_mday ,2);
 
 }
 
