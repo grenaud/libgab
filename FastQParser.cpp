@@ -56,7 +56,7 @@ bool       FastQParser::hasData(){
 	string * seq = new string();
 
 	while(flag){
-	    char peekChar=fastqFile.peek();
+	    int peekChar=fastqFile.peek();  // int, not char: char is unsigned on aarch64, so a char would never equal EOF (-1)
 	    if(peekChar ==  EOF){
 		toreturn=new FastQObj(id,seq,0,isFasta);
 		return true;
